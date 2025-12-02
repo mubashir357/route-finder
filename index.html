@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>🚗 Smart Route Finder</title>
+  <meta charset="utf-8" />
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      margin: 0; padding: 0;
+      text-align: center;
+      background: #f4f4f4;
+    }
+    #map { height: 500px; width: 90%; margin: 20px auto; border-radius: 12px; box-shadow: 0 0 10px rgba(0,0,0,0.3); }
+    button, select, input { padding: 8px; margin: 4px; border-radius: 6px; border: 1px solid #ccc; }
+    button { background: #007bff; color: white; cursor: pointer; }
+    button:hover { background: #0056b3; }
+    #route-info, #fuel-info, #weather { margin-top: 10px; }
+  </style>
+
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet-routing-machine/dist/leaflet-routing-machine.css" />
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/leaflet-routing-machine/dist/leaflet-routing-machine.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+</head>
+
+<body>
+  <h2>🚗 Smart Route Finder</h2>
+
+  <div>
+    <input id="searchBox" placeholder="Search location..." />
+    <button onclick="searchLocation()">🔍 Search</button>
+    <select id="modeSelect">
+      <option value="driving-car">Driving</option>
+      <option value="cycling-regular">Cycling</option>
+      <option value="foot-walking">Walking</option>
+    </select>
+    <button onclick="locateMe()">📍 My Location</button>
+    <button onclick="toggleMapMode()">🌙 Toggle Mode</button>
+    <button onclick="toggleTraffic()">🚦 Traffic</button>
+    <button onclick="resetMap()">♻️ Reset</button>
+  </div>
+
+  <div>
+    <button onclick="saveRoute()">💾 Save Route</button>
+    <button onclick="loadRoute()">📂 Load Route</button>
+    <button onclick="downloadSnapshot()">📸 Snapshot</button>
+    <button onclick="drawRadius()">⭕ Radius</button>
+    <button onclick="findNearby()">🏙️ POIs</button>
+  </div>
+
+  <div>
+    <input type="number" id="speedInput" placeholder="Speed (km/h)" min="10" max="200">
+    <button onclick="updateETA()">⚡ Update ETA</button>
+    <button onclick="startLiveTracking()">📡 Live Tracking</button>
+  </div>
+
+  <div id="map"></div>
+  <div id="route-info"></div>
+  <div id="fuel-info"></div>
+  <div id="weather"></div>
+
+  <script>
+    let map = L.map('map').setView([20, 78], 5);
+    let waypoints = [], control, vehicleMarker, radiusCircle, trafficLayer, darkMode = false;
+    let currentRouteDistance = 0, currentDuration = 0;
+
+    // Base map layers
+    const lightLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png');
+    const darkLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png');
+    lightLayer.addTo(map);
+
+    const startIcon = L.icon({ iconUrl: 'https://cdn-icons-png.flaticon.com/512/684/684908.png', iconSize: [30, 40] });
+    const endIcon = L.icon({ iconUrl: 'https://cdn-icons-png.flaticon.com/512/252/252025.png', iconSize: [30, 40] });
+
+    // Add waypoints by clicking
+    map.on('click', e => {
+      waypoints.push(L.latLng(e.latlng.lat, e.latlng.lng));
+      L.marker(e.latlng, {icon: waypoints.length === 1 ? startIcon : endIcon}).addTo(map);
+      drawRoute();
+    });
+
+    function drawRoute() {
+      if (waypoints.length >= 2) {
+        if (control) map.removeControl(control);
+        control = L.Routing.control({
+          waypoints,
+          routeWhileDragging: true,
+          lineOptions: {styles: [{color: 'blue', weight: 5}]}
+        }).addTo(map);
+
+        control.on('routesfound', e => {
+          const route = e.routes[0];
+          const coords = route.coordinates;
+
+          // Accurate distance
+          let total = 0;
+          for (let i = 1; i < coords.length; i++) total += map.distance(coords[i - 1], coords[i]);
+
+          const km = (total / 1000).toFixed(3);
+          const mins = (route.summary.totalTime / 60).toFixed(1);
+          currentRouteDistance = km;
+          currentDuration = mins;
+
+          document.getElementById('route-info').innerText =
+            `🛣️ Distance: ${km} km | ⏱️ Duration: ${mins} mins`;
+
+          animateVehicle(coords);
+          estimateFuel(km, mins);
+          fetchWeather(coords[0].lat, coords[0].lng);
+        });
+      }
+    }
+
+    // 🔍 Search
+    function searchLocation() {
+      const place = document.getElementById('searchBox').value;
+      if (!place) return alert("Enter location");
+      fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${place}`)
+        .then(res => res.json()).then(data => {
+          if (data[0]) map.setView([data[0].lat, data[0].lon], 13);
+        });
+    }
+
+    // 📍 Locate Me
+    function locateMe() {
+      map.locate({setView: true, maxZoom: 15});
+    }
+    map.on('locationfound', e => L.marker(e.latlng).addTo(map).bindPopup("📍 You are here").openPopup());
+
+    // 🏎️ Vehicle Animation
+    function animateVehicle(coords) {
+      if (vehicleMarker) map.removeLayer(vehicleMarker);
+      let i = 0;
+      vehicleMarker = L.marker(coords[0], {icon: L.icon({iconUrl: 'https://cdn-icons-png.flaticon.com/512/744/744465.png', iconSize: [30,30]})}).addTo(map);
+      const interval = setInterval(() => {
+        if (i < coords.length) vehicleMarker.setLatLng(coords[i++]);
+        else clearInterval(interval);
+      }, 200);
+    }
+
+    // 💾 Save/Load
+    function saveRoute() {
+      localStorage.setItem("savedRoute", JSON.stringify(waypoints));
+      alert("✅ Route saved!");
+    }
+    function loadRoute() {
+      const saved = localStorage.getItem("savedRoute");
+      if (!saved) return alert("No route found!");
+      waypoints = JSON.parse(saved);
+      drawRoute();
+    }
+
+    // 📸 Snapshot
+    async function downloadSnapshot() {
+      const canvas = await html2canvas(document.body);
+      const imgData = canvas.toDataURL('image/png');
+      const { jsPDF } = window.jspdf;
+      const pdf = new jsPDF();
+      pdf.text("Smart Route Finder Snapshot", 10, 10);
+      pdf.addImage(imgData, 'PNG', 10, 20, 180, 120);
+      pdf.save("route_snapshot.pdf");
+    }
+
+    // ⛽ Fuel & ETA
+    function estimateFuel(distance, time) {
+      const mileage = 15, fuelCost = 100;
+      const cost = ((distance / mileage) * fuelCost).toFixed(2);
+      document.getElementById('fuel-info').innerText = `⛽ Fuel: ₹${cost} | ETA: ${time} mins`;
+    }
+
+    function updateETA() {
+      const speed = document.getElementById("speedInput").value;
+      if (!speed || speed <= 0) return alert("Enter valid speed!");
+      const newTime = (currentRouteDistance / speed * 60).toFixed(1);
+      document.getElementById('fuel-info').innerText += ` | Custom ETA: ${newTime} mins`;
+    }
+
+    // 🌤️ Weather Integration
+    async function fetchWeather(lat, lon) {
+      const key = "YOUR_OPENWEATHER_KEY";
+      const url = `https://api.openweathermap.org/data/2.5/weather?lat=${lat}&lon=${lon}&appid=${key}&units=metric`;
+      const res = await fetch(url);
+      const data = await res.json();
+      if (data.weather)
+        document.getElementById('weather').innerText =
+          `🌡️ ${data.main.temp}°C | ${data.weather[0].description}`;
+    }
+
+    // 🚦 Traffic Layer
+    function toggleTraffic() {
+      if (trafficLayer) {
+        map.removeLayer(trafficLayer);
+        trafficLayer = null;
+      } else {
+        trafficLayer = L.tileLayer(`https://api.mapbox.com/styles/v1/mapbox/traffic-day-v2/tiles/{z}/{x}/{y}?access_token=YOUR_MAPBOX_TOKEN`, {
+          tileSize: 512, zoomOffset: -1
+        }).addTo(map);
+      }
+    }
+
+    // 🌙 Dark/Light Mode
+    function toggleMapMode() {
+      darkMode = !darkMode;
+      if (darkMode) {
+        map.removeLayer(lightLayer);
+        darkLayer.addTo(map);
+      } else {
+        map.removeLayer(darkLayer);
+        lightLayer.addTo(map);
+      }
+    }
+
+    // 📡 Live Tracking
+    function startLiveTracking() {
+      navigator.geolocation.watchPosition(pos => {
+        const latlng = [pos.coords.latitude, pos.coords.longitude];
+        L.circleMarker(latlng, {radius: 6, color: "red"}).addTo(map);
+        map.setView(latlng);
+      }, err => alert("Location error"), {enableHighAccuracy: true});
+    }
+
+    function resetMap() {
+      map.eachLayer(l => { if (l instanceof L.Marker || l instanceof L.Circle) map.removeLayer(l); });
+      if (control) map.removeControl(control);
+      waypoints = [];
+      document.getElementById('route-info').innerText = '';
+      document.getElementById('fuel-info').innerText = '';
+      document.getElementById('weather').innerText = '';
+    }
+  </script>
+</body>
+</html>
